@@ -21,7 +21,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+if __package__:
+    from .even_ai_settings import read_agent_id, request_even_ai_new_session, write_json
+else:
+    from even_ai_settings import read_agent_id, request_even_ai_new_session, write_json
+
 EXTENSION_ID = "xangi-even-g2"
+SESSION_RESET_PATH = "/api/session/reset"
+SETTINGS_PATHS = {"/ui", "/api/settings", SESSION_RESET_PATH}
 
 
 def load_env_file(path: Path, environ: dict[str, str]) -> None:
@@ -62,6 +69,7 @@ class Runtime:
         self.repo_dir = repo_dir
         self.workspace = workspace
         self.environ = environ
+        self.settings_file = workspace / ".xangi" / EXTENSION_ID / "even-ai-settings.json"
         self.log_threads: list[threading.Thread] = []
         self.bridge: subprocess.Popen[bytes] | None = None
         self.stt: subprocess.Popen[bytes] | None = None
@@ -75,6 +83,11 @@ class Runtime:
         if not bridge_token:
             raise RuntimeError("EVEN_BRIDGE_TOKEN is required for managed device access")
         child_env["EVEN_BRIDGE_TOKEN"] = bridge_token
+        child_env["EVEN_AI_SETTINGS_FILE"] = str(self.settings_file)
+        child_env.setdefault(
+            "EVEN_AI_SESSION_FILE",
+            str(self.workspace / ".xangi" / "xangi-even-g2" / "even-ai-session.json"),
+        )
         child_env["EVEN_BRIDGE_HOST"] = "127.0.0.1"
         child_env["EVEN_STT_HOST"] = "127.0.0.1"
         host_url = child_env.get("XANGI_EXTENSION_HOST_URL", "").rstrip("/")
@@ -91,6 +104,25 @@ class Runtime:
         except Exception:
             self.stop()
             raise
+
+    def list_agents(self) -> list[dict[str, str]]:
+        host = (
+            self.environ.get("XANGI_EXTENSION_HOST_URL")
+            or self.environ.get("XANGI_BASE_URL")
+            or "http://127.0.0.1:3100"
+        ).rstrip("/")
+        response = probe_json(f"{host}/api/agents", timeout=5.0)
+        agents = response.get("agents") if isinstance(response, dict) else None
+        if not isinstance(agents, list):
+            raise RuntimeError("xangi agent list unavailable")
+        return [
+            {"id": agent["id"], "name": agent["name"]}
+            for agent in agents
+            if isinstance(agent, dict)
+            and isinstance(agent.get("id"), str)
+            and agent["id"]
+            and isinstance(agent.get("name"), str)
+        ]
 
     def start_bound_child(self, name: str, script: Path, env: dict[str, str], prefix: str) -> subprocess.Popen:
         with socket.socket() as listener:
@@ -223,17 +255,106 @@ def make_handler(runtime: Runtime, token: str):
         def do_POST(self) -> None:  # noqa: N802
             self.handle_request()
 
+        def send_content(self, status: int, body: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if content_type.startswith("text/html"):
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                    "connect-src 'self'; form-action 'none'; frame-ancestors 'self'; base-uri 'self'",
+                )
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_json(self, status: int, value: dict) -> None:
+            body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+            self.send_content(status, body, "application/json; charset=utf-8")
+
+        def handle_settings(self) -> None:
+            if self.command == "GET":
+                try:
+                    agents = runtime.list_agents()
+                except RuntimeError:
+                    self.send_json(502, {"error": "エージェント一覧を読み込めませんでした。"})
+                    return
+                try:
+                    agent_id = read_agent_id(
+                        runtime.settings_file, runtime.environ.get("EVEN_AI_AGENT_ID", "").strip()
+                    )
+                except (OSError, ValueError):
+                    self.send_json(500, {"error": "担当設定を読み込めませんでした。"})
+                    return
+                self.send_json(200, {"agentId": agent_id, "agents": agents})
+                return
+
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 4096 or self.headers.get_content_type() != "application/json":
+                    raise ValueError("Invalid settings request")
+                settings = json.loads(self.rfile.read(length))
+                if not isinstance(settings, dict) or settings.keys() != {"agentId"}:
+                    raise ValueError("Invalid settings fields")
+                agent_id = settings["agentId"]
+                if not isinstance(agent_id, str):
+                    raise ValueError("Invalid agent ID")
+            except ValueError:
+                self.send_json(400, {"error": "担当の指定が無効です。"})
+                return
+            if agent_id:
+                try:
+                    agents = runtime.list_agents()
+                except RuntimeError:
+                    self.send_json(502, {"error": "エージェント一覧を読み込めませんでした。"})
+                    return
+                if not any(agent["id"] == agent_id for agent in agents):
+                    self.send_json(400, {"error": "登録済みのエージェントを選択してください。"})
+                    return
+            try:
+                write_json(runtime.settings_file, settings)
+            except (OSError, ValueError):
+                self.send_json(500, {"error": "担当設定を保存できませんでした。"})
+                return
+            self.send_json(200, settings)
+
+        def handle_session_reset(self) -> None:
+            if self.command != "POST":
+                self.send_error(405)
+                return
+            try:
+                request_even_ai_new_session(Path(runtime.environ["EVEN_AI_SESSION_FILE"]))
+            except (OSError, ValueError):
+                self.send_json(500, {"error": "新しい会話を開始できませんでした。"})
+                return
+            self.send_json(200, {"ok": True})
+
         def handle_request(self) -> None:
             if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()):
                 self.send_error(401)
                 return
             if self.path == "/health" and self.command == "GET":
-                body = json.dumps(runtime.health(), ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self.send_json(200, runtime.health())
+                return
+            if self.path in SETTINGS_PATHS:
+                if "X-Xangi-Device-Authorization" in self.headers:
+                    self.send_error(404)
+                    return
+                if self.path == "/api/settings":
+                    self.handle_settings()
+                elif self.path == SESSION_RESET_PATH:
+                    self.handle_session_reset()
+                elif self.command == "GET":
+                    try:
+                        html = (runtime.repo_dir / "bridge" / "settings.html").read_bytes()
+                    except OSError:
+                        self.send_error(500, "Settings page unavailable")
+                    else:
+                        self.send_content(200, html, "text/html; charset=utf-8")
+                else:
+                    self.send_error(405)
                 return
             if not self.path.startswith("/device/"):
                 self.send_error(404)
@@ -252,6 +373,9 @@ def make_handler(runtime: Runtime, token: str):
             expected = runtime.environ.get("EVEN_BRIDGE_TOKEN", "").strip()
             if not expected or not hmac.compare_digest(given.encode(), expected.encode()):
                 self.send_error(401)
+                return
+            if parsed.path in SETTINGS_PATHS:
+                self.send_error(404)
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))

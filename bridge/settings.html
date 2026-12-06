@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Even AI の担当設定</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font: 100%/1.6 system-ui, sans-serif;
+    }
+    body {
+      margin: 0;
+      background: Canvas;
+      color: CanvasText;
+    }
+    main {
+      max-width: 28rem;
+      margin-inline: auto;
+      padding: clamp(1rem, 5vw, 2rem);
+    }
+    h1 { margin: 0 0 1rem; font-size: 1.375rem; }
+    fieldset { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
+    label { display: block; margin-bottom: .375rem; font-weight: 600; }
+    select, button {
+      box-sizing: border-box;
+      min-height: 2.75rem;
+      padding: .375rem .75rem;
+      border: 1px solid GrayText;
+      border-radius: .375rem;
+      font: inherit;
+    }
+    select { width: 100%; }
+    button[type="submit"]:not(:disabled) { background: Highlight; border-color: Highlight; color: HighlightText; }
+    :focus-visible { outline: 2px solid Highlight; outline-offset: 3px; }
+    #hint { margin: .5rem 0 1rem; }
+    #new-conversation { margin-top: 1rem; }
+    #status, #error, #conversation-status { margin: .75rem 0 0; }
+    #status:empty, #error:empty, #conversation-status:empty { margin: 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Even AI の担当設定</h1>
+    <form id="settings">
+      <fieldset id="fields" disabled>
+        <label for="agent">担当エージェント</label>
+        <select id="agent" aria-describedby="hint">
+          <option value="">xangi の既定</option>
+        </select>
+        <p id="hint">保存した担当は次の発話から使われます。担当に作業チャンネルがある場合、発話と回答はそのチャンネルに送られます。</p>
+        <button type="submit">保存</button>
+      </fieldset>
+    </form>
+    <p id="status" role="status">読み込み中…</p>
+    <p id="error" role="alert"></p>
+    <button type="button" id="new-conversation">新しい会話</button>
+    <p id="conversation-status" role="status"></p>
+  </main>
+  <script>
+    const form = document.querySelector("#settings");
+    const fields = document.querySelector("#fields");
+    const agent = document.querySelector("#agent");
+    const status = document.querySelector("#status");
+    const errorMessage = document.querySelector("#error");
+    const newConversation = document.querySelector("#new-conversation");
+    const conversationStatus = document.querySelector("#conversation-status");
+    const endpoint = "./api/settings";
+
+    async function loadSettings() {
+      try {
+        const response = await fetch(endpoint);
+        if (!response.ok) throw new Error();
+        const { agentId, agents } = await response.json();
+        for (const { id, name } of agents) {
+          agent.add(new Option(name, id));
+        }
+        if (agentId && !agents.some(({ id }) => id === agentId)) {
+          const unavailable = new Option("登録されていない担当", agentId);
+          unavailable.disabled = true;
+          agent.add(unavailable);
+          errorMessage.textContent = "保存済みの担当が一覧にありません。別の担当を選択してください。";
+        }
+        agent.value = agentId;
+        fields.disabled = false;
+      } catch {
+        errorMessage.textContent = "設定を読み込めませんでした。ページを再読み込みしてください。";
+      } finally {
+        status.textContent = "";
+      }
+    }
+
+    agent.addEventListener("change", () => {
+      status.textContent = "";
+      errorMessage.textContent = "";
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (fields.disabled) return;
+      const agentId = agent.value;
+      fields.disabled = true;
+      status.textContent = "保存中…";
+      errorMessage.textContent = "";
+      try {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ agentId }),
+        });
+        if (!response.ok) {
+          const failure = await response.json().catch(() => ({}));
+          errorMessage.textContent = failure.error || "担当設定を保存できませんでした。";
+          return;
+        }
+        status.textContent = "担当を保存しました。";
+      } catch {
+        errorMessage.textContent = "担当設定を保存できませんでした。";
+      } finally {
+        if (errorMessage.textContent) status.textContent = "";
+        fields.disabled = false;
+      }
+    });
+    newConversation.addEventListener("click", async () => {
+      newConversation.disabled = true;
+      conversationStatus.textContent = "処理中…";
+      try {
+        const response = await fetch("./api/session/reset", { method: "POST" });
+        if (!response.ok) throw new Error();
+        conversationStatus.textContent = "次の質問から新しい会話を始めます。";
+      } catch {
+        conversationStatus.textContent = "新しい会話を開始できませんでした。";
+      } finally {
+        newConversation.disabled = false;
+      }
+    });
+    loadSettings();
+  </script>
+</body>
+</html>

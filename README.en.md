@@ -2,35 +2,23 @@
 
 [日本語](README.md) | English
 
-Read [xangi](https://github.com/karaage0703/xangi) conversations and speak to your assistant through an Even Hub app for Even Realities G2.
+Speak to your own [xangi](https://github.com/karaage0703/xangi) from Even Realities G2. The built-in **Even AI** is the easiest way to get started.
 
-## Features
+<img src="docs/images/xangi-even-g2-cover.png" width="640" alt="The blue xangi X logo beside smart glasses showing a reply on the lens">
 
-- Read Web, Discord, and Slack conversation history on the glasses
-- Transcribe speech, review it, and send it to Web or Discord conversations
-- View responses and reply suggestions to continue the conversation
-- Connect to your own xangi through Tailscale and transcribe with local Whisper
+## Talk to xangi through Even AI
 
-## Architecture
+Even AI transcribes your speech and sends text to xangi. Use the Even Realities app and Tailscale on your phone, and run this extension's bridge on the xangi host. **This setup requires only the bridge on the host, so you can skip installing local Whisper and the dedicated Even Hub app.**
 
-```mermaid
-flowchart LR
-    G2[Even G2 / Even Hub] <--> Bridge[bridge]
-    Bridge <--> Xangi[xangi Web API]
-    Bridge --> STT[Local Whisper]
-```
+1. Follow [XANGI_SETUP](XANGI_SETUP.en.md) to start the bridge on the xangi host.
+2. Connect your phone to the same tailnet. In the Even Realities app, register the URL and token under **Even AI → Settings → Agent configuration → Custom agent**.
+3. Say “Hey Even” on G2. If the reply takes longer, say “previous answer” to retrieve it.
 
-The bridge and speech service can run as a xangi Managed Extension. See the [design guide](docs/design.en.md).
+Choose the responding agent in xangi Web under **Extensions → xangi-even-g2 → Open**. If the selected agent has a Discord or Slack work channel, the conversation starts there. To start over, select **新しい会話 (New conversation)** on the extension page. Your next question starts the new conversation.
 
-## Get Started
+## Open conversations in the Even Hub app
 
-You need Even G2, an iPhone with Even Hub, and a machine running xangi. Connect the iPhone and machine to the same Tailscale network.
-
-1. Start the bridge and speech service using the [Extension setup](XANGI_SETUP.en.md).
-2. Build and install the Even Hub app using the [setup guide](docs/setup.en.md).
-3. Save the Bridge URL and Token in the iPhone companion screen, then open a conversation on G2.
-
-See [usage](docs/usage.en.md) for controls and the [setup guide](docs/setup.en.md) for manual installation and troubleshooting.
+Use the dedicated Even Hub app to browse existing Web, Discord, and Slack conversations on G2, or to wait for a long reply to appear in the open conversation. Voice input in this app uses bridge-side transcription, such as local Whisper. See the [app setup guide](docs/setup.en.md) and [usage guide](docs/usage.en.md).
 
 ## Documentation
 

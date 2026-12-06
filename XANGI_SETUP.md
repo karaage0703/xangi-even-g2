@@ -1,22 +1,19 @@
 # xangi Extension セットアップ
 
-このリポジトリは、Even G2 bridge とローカル Whisper を xangi の Managed
-Extension として起動できます。
+標準Even AIからxangiを使うには、Managed Extensionとしてbridgeを起動します。文字起こしはEven AIが行うので、xangi側にWhisperをインストールする必要はありません。
 
 ## Extensionをセットアップする
 
-1. Python 環境を作成します。
+1. 初回はリポジトリの `bridge` ディレクトリで、Python環境と設定ファイルを用意します。以下はEven AIだけを使う場合の手順です。
 
    ```bash
    cd bridge
-   uv sync
+   uv venv --python 3.12
    cp .env.example .env
    ```
 
-2. `bridge/.env` を編集します。`EVEN_BRIDGE_TOKEN` は外部へ公開しないでください。
-   Managed runtime は親 xangi の Web URL を自動利用するため、`XANGI_BASE_URL` は
-   単体起動時のfallbackです。
-3. リポジトリrootでExtensionを登録・起動します。
+2. `bridge/.env` の `EVEN_BRIDGE_TOKEN` に自分専用のランダムなトークンを設定します。設定例のままならbridgeだけが起動します。Managed Extensionは親のxangi Web URLを使います。
+3. リポジトリのルートに戻り、拡張を登録して起動します。
 
    ```bash
    xangi extension link ./xangi-extension.json
@@ -25,14 +22,9 @@ Extension として起動できます。
    xangi extension doctor xangi-even-g2
    ```
 
-   `start`だけで完了とせず、`doctor`でbridgeとSTTがreadyになることを確認します。
-4. `xangi extension list`で`xangi-even-g2`がautostartとして登録されたことを確認します。
-5. Managed Extensionでは、Bridge URLには下記手順で作る短いHTTPS URLを設定します。内部の転送先は`http://<xangi-host>:<xangi-port>/api/devices/xangi-even-g2`です。この入口に対応したxangi本体が必要です。専用tokenは`EVEN_BRIDGE_TOKEN`（`DEVICE_BRIDGE_TOKEN`も利用可）を使います。bridgeとSTTはloopbackの自動割当ポートで起動し、設定済みのHOST/PORTは単体起動時だけ使います。内部ポートをcompanionへ設定しないでください。
+   `doctor` で `ready: true` を確認します。Even AIのみなら `stt.enabled: false` と表示されます。
 
-旧PM2プロセスは移行確認後に停止してください。既存の8791番URLは共通入口へ変更する必要があります。
-
-bridgeだけを起動し、外部STT endpointまたはcommandを使う場合は
-`EVEN_EXTENSION_STT_ENABLED=false`を設定します。
+bridgeは自動割り当ての内部ポートで待ち受けます。スマホは下記のTailnet内HTTPS URLを使います。旧PM2版を利用していた場合は、新しいURLで接続を確認してから旧プロセスを停止してください。
 
 ## 短いHTTPS URLで接続する（推奨）
 
@@ -49,7 +41,24 @@ tailscale serve --bg --https=18888 http://127.0.0.1:18888
 tailscale serve --bg --https=18888 --set-path=/eveng2 http://127.0.0.1:18888/api/devices/xangi-even-g2
 ```
 
-### iPhoneで設定する
+### スマホでEven AIを設定する
+
+Even Realitiesアプリ **2.5.0以降**で **Even AI → 設定 → エージェント設定 → カスタムエージェント** を開きます。
+
+1. 名前に `xangi`、URLに以下の形式を入力します。Tokenには `bridge/.env` の `EVEN_BRIDGE_TOKEN` を入力します。`DEVICE_BRIDGE_TOKEN` も設定している場合は、そちらが優先されます。
+
+   ```text
+   https://<自分のマシン>.<自分のTailnet>.ts.net:18888/eveng2/v1/chat/completions
+   ```
+
+2. 保存して **マイエージェント → xangi** を選び、G2で短い質問を試します。
+3. xangi Webの **拡張 → xangi-even-g2 → 開く** で担当を選べます。担当に作業チャンネルが設定されている場合、会話はそこに作られます。
+
+[Even公式のカスタムエージェント設定ガイド](https://support.evenrealities.com/hc/en-us/articles/18505639031055-Custom-Agent-Setup-Guide)
+
+### 専用Even Hubアプリで接続する
+
+専用アプリで音声入力するには、bridge側に文字起こしを用意します。ローカルWhisperを使う場合は、リポジトリの `bridge` ディレクトリで `uv sync --frozen` を実行し、`bridge/.env` の `EVEN_EXTENSION_STT_ENABLED` を `true` にします。起動済みの場合は `xangi extension restart xangi-even-g2` で反映します。
 
 上のコマンドが表示したホスト名を使い、companionアプリの **Bridge URL** に次のURLを保存します。トークン欄には自分の専用トークンを設定します。
 
@@ -58,6 +67,8 @@ https://<自分のマシン>.<自分のTailnet>.ts.net:18888/eveng2
 ```
 
 xangiの画面を開くときは、末尾の `/eveng2` を除いたURLを使います。HTTPSの証明書はホスト名に対して発行されるため、`100.x.x.x` のIPアドレスではなく、このホスト名を使ってください。G2でセッション一覧が表示されれば接続できています。トークンは他人に共有しないでください。
+
+すでにWhisperを起動していてEven AIだけに切り替える場合は、`EVEN_EXTENSION_STT_ENABLED=false` にして拡張を再起動します。親プロセスに同名の環境変数が設定されている場合は、そちらが優先されます。
 
 <details>
 <summary>既存のTailscale設定から移行する場合</summary>
@@ -83,8 +94,7 @@ xangiの画面を開くときは、末尾の `/eveng2` を除いたURLを使い�
 ## 更新
 
 repository管理Extensionの更新では、manifestの`update.prepare`が
-`bridge/uv.lock`どおりに`uv sync --frozen`を実行します。更新後は`status`と
-`doctor`を再確認し、必要なら同梱skillの実質差分を別途提案します。
+`bridge/uv.lock`どおりに`uv sync --frozen`を実行します。Whisperの依存パッケージもインストールされますが、`EVEN_EXTENSION_STT_ENABLED=false` ならWhisperのプロセスは起動しません。更新後は `doctor` で稼働状況を確認してください。
 
 ## ログ
 

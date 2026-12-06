@@ -1,7 +1,339 @@
+import io
+import json
+import tempfile
+import threading
+import time
 import unittest
-from unittest.mock import patch
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import call, patch
 
 from bridge import even_g2_bridge
+
+
+class EvenAiTest(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.multiple(
+            even_g2_bridge,
+            TOKEN="test-token",
+            EVEN_AI_AGENT_ID="",
+            EVEN_AI_SETTINGS_FILE=Path(temporary) / "settings.json",
+            EVEN_AI_SESSION_FILE=Path(temporary) / "session.json",
+        ))
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), even_g2_bridge.Handler)
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, path, *, token="test-token", body=None):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_port}/eveng2{path}",
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        try:
+            response = urllib.request.urlopen(request, timeout=3)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            return response.code, json.load(response)
+
+    @staticmethod
+    def chat(text):
+        return {"model": "openclaw", "messages": [{"role": "user", "content": text}]}
+
+    def test_even_ai_requires_token_for_both_routes(self):
+        self.assertEqual(self.request("/v1/models", token="")[0], 401)
+        code, body = self.request("/v1/models")
+        self.assertEqual((code, body["object"], body["data"][0]["id"]), (200, "list", "openclaw"))
+        self.assertEqual(self.request("/v1/chat/completions", token="", body=self.chat("Test"))[0], 401)
+        with patch.object(even_g2_bridge, "TOKEN", ""):
+            self.assertEqual(self.request("/v1/models")[0], 503)
+            self.assertEqual(self.request("/health")[0], 200)
+
+    @patch.object(even_g2_bridge, "even_ai_reply", return_value="reply")
+    @patch.object(even_g2_bridge, "request_json")
+    def test_latest_message_uses_same_web_session_and_configured_agent(self, upstream, reply):
+        catalog = {"agents": [{"id": "configured-agent", "workChannel": None}]}
+        upstream.side_effect = [catalog, {"sessionId": "g2-session"}, catalog]
+        with patch.object(even_g2_bridge, "EVEN_AI_AGENT_ID", "configured-agent"):
+            for text in ("first", "again"):
+                body = self.chat(text)
+                body["messages"].insert(0, {"role": "user", "content": "older message"})
+                body["model"] = "untrusted-client-agent"
+                status, response = self.request("/v1/chat/completions", body=body)
+                self.assertEqual(status, 200)
+                self.assertEqual(response["choices"][0]["message"]["content"], "reply")
+        self.assertEqual(upstream.call_args_list, [
+            call("GET", "/api/agents", timeout=5),
+            call("POST", "/api/sessions", {"agentId": "configured-agent"}, timeout=5),
+            call("GET", "/api/agents", timeout=5),
+        ])
+        self.assertEqual([c.args[:2] for c in reply.call_args_list], [
+            ("g2-session", "first"), ("g2-session", "again"),
+        ])
+        self.assertEqual(even_g2_bridge.EVEN_AI_SESSION_FILE.stat().st_mode & 0o777, 0o600)
+
+    @patch.object(even_g2_bridge, "request_json")
+    def test_work_channel_creates_linked_session_and_reuses_it(self, upstream):
+        even_g2_bridge.write_json(even_g2_bridge.EVEN_AI_SETTINGS_FILE, {"agentId": "glasses"})
+        for platform, channel_id in (("discord", "123456789"), ("slack", "C123456789")):
+            with self.subTest(platform=platform):
+                even_g2_bridge.EVEN_AI_SESSION_FILE.unlink(missing_ok=True)
+                upstream.reset_mock()
+                channel = {"platform": platform, "channelId": channel_id}
+                catalog = {"agents": [
+                    {"id": "other", "workChannel": {"platform": platform, "channelId": "other-channel"}},
+                    {"id": "glasses", "workChannel": channel},
+                ]}
+                upstream.side_effect = [
+                    catalog, {"sessionId": "linked/session"},
+                    {"turn": {"state": "completed", "result": "first reply"}},
+                    catalog, {"turn": {"state": "completed", "result": "second reply"}},
+                ]
+                for message, expected in (("first", "first reply"), ("second", "second reply")):
+                    code, result = self.request("/v1/chat/completions", body=self.chat(message))
+                    self.assertEqual(code, 200, result)
+                    self.assertEqual(result["choices"][0]["message"]["content"], expected)
+
+                self.assertEqual([request.args[:2] for request in upstream.call_args_list], [
+                    ("GET", "/api/agents"),
+                    ("POST", "/api/sessions"),
+                    ("POST", "/api/sessions/linked%2Fsession/turns"),
+                    ("GET", "/api/agents"),
+                    ("POST", "/api/sessions/linked%2Fsession/turns"),
+                ])
+                _, creation, first, _, second = upstream.call_args_list
+                request_id = creation.args[2]["requestId"]
+                self.assertIsInstance(request_id, str)
+                self.assertTrue(request_id)
+                self.assertEqual(creation.args[2], {
+                    "mode": "linked", "agentId": "glasses", "expectedAgentId": "glasses",
+                    "expectedChannel": channel, "message": "first", "requestId": request_id,
+                })
+                self.assertEqual([first.args[2]["message"], second.args[2]["message"]], ["first", "second"])
+                self.assertNotEqual(first.args[2]["requestId"], second.args[2]["requestId"])
+                saved = even_g2_bridge.read_even_ai_session()
+                self.assertEqual(saved["sessionId"], "linked/session")
+                self.assertEqual(saved["latestRequestId"], second.args[2]["requestId"])
+                upstream.reset_mock(side_effect=True)
+                upstream.return_value = {"turn": {"state": "completed", "result": "saved reply"}}
+                code, result = self.request("/v1/chat/completions", body=self.chat("前の回答"))
+                self.assertEqual(code, 200, result)
+                self.assertEqual(result["choices"][0]["message"]["content"], "saved reply")
+                upstream.assert_called_once_with(
+                    "GET", f"/api/sessions/linked%2Fsession/turn-requests/{saved['latestRequestId']}", timeout=5
+                )
+
+    @patch.object(even_g2_bridge, "request_json")
+    def test_even_ai_passes_only_the_transcript_to_xangi(self, upstream):
+        upstream.side_effect = [
+            {"sessionId": "g2-session"},
+            {"turn": {"state": "completed", "result": "reply"}},
+        ]
+        message = "新しい会話。"
+        status, response = self.request("/v1/chat/completions", body=self.chat(message))
+        self.assertEqual(status, 200, response)
+        self.assertEqual(upstream.call_args.args[2]["message"], message)
+        self.assertFalse(even_g2_bridge.even_ai_session_generation(even_g2_bridge.EVEN_AI_SESSION_FILE))
+
+    def test_voice_control_releases_the_lock_before_sending_its_reply(self):
+        send = even_g2_bridge.Handler._send_even_ai_reply
+        lock_states = []
+
+        def check_lock(handler, answer):
+            lock_states.append(even_g2_bridge.EVEN_AI_LOCK.locked())
+            send(handler, answer)
+
+        with patch.object(even_g2_bridge.Handler, "_send_even_ai_reply", check_lock):
+            status, _ = self.request("/v1/chat/completions", body=self.chat("さっきの返事"))
+            self.assertEqual(status, 200)
+
+        self.assertEqual(lock_states, [False])
+
+    @patch.object(even_g2_bridge, "request_json")
+    def test_linked_creation_timeout_reuses_the_receipt_before_sending_a_turn(self, upstream):
+        even_g2_bridge.write_json(even_g2_bridge.EVEN_AI_SETTINGS_FILE, {"agentId": "glasses"})
+        catalog = {"agents": [{
+            "id": "glasses",
+            "workChannel": {"platform": "discord", "channelId": "123456789"},
+        }]}
+        upstream.side_effect = [
+            catalog, TimeoutError,
+            catalog,
+            catalog, {"sessionId": "discord-session"},
+            {"turn": {"state": "completed", "result": "reply"}},
+        ]
+
+        for prompt in ("initial question", "a different question"):
+            code, response = self.request("/v1/chat/completions", body=self.chat(prompt))
+            self.assertEqual(code, 200)
+            self.assertEqual(
+                response["choices"][0]["message"]["content"], even_g2_bridge.EVEN_AI_LINKED_CREATION_PENDING
+            )
+        code, response = self.request("/v1/chat/completions", body=self.chat("initial question"))
+        self.assertEqual(code, 200)
+        self.assertEqual(response["choices"][0]["message"]["content"], "reply")
+        requests = [request.args for request in upstream.call_args_list if request.args[0] == "POST"]
+        self.assertEqual([request[1] for request in requests], [
+            "/api/sessions", "/api/sessions", "/api/sessions/discord-session/turns",
+        ])
+        self.assertEqual(requests[0][2]["requestId"], requests[1][2]["requestId"])
+        self.assertNotIn("pendingCreation", even_g2_bridge.read_even_ai_session())
+
+    @patch.object(even_g2_bridge, "request_json")
+    def test_unavailable_agent_settings_never_fall_back_to_web(self, upstream):
+        even_g2_bridge.write_json(even_g2_bridge.EVEN_AI_SETTINGS_FILE, {"agentId": "glasses"})
+        saved = {
+            "target": {"xangi": even_g2_bridge.XANGI_BASE_URL, "agent": "glasses"},
+            "sessionId": "old-web-session", "latestRequestId": "old-request",
+        }
+        even_g2_bridge.write_json(even_g2_bridge.EVEN_AI_SESSION_FILE, saved)
+        for catalog in (
+            urllib.error.HTTPError("http://localhost/api/agents", 503, "Unavailable", {}, None),
+            {"agents": [{"id": "other", "workChannel": None}]},
+            {"agents": [{"id": "glasses", "workChannel": {"platform": "slack"}}]},
+        ):
+            with self.subTest(catalog=catalog):
+                upstream.reset_mock()
+                upstream.side_effect = [catalog]
+                code, result = self.request("/v1/chat/completions", body=self.chat("test"))
+                self.assertEqual(code, 502, result)
+                upstream.assert_called_once_with("GET", "/api/agents", timeout=5)
+                self.assertEqual(even_g2_bridge.read_even_ai_session(), saved)
+
+    @patch.object(even_g2_bridge, "even_ai_reply", side_effect=TimeoutError)
+    @patch.object(even_g2_bridge, "request_json", return_value={"sessionId": "g2-session"})
+    def test_timeout_does_not_resubmit_the_message(self, upstream, reply):
+        self.assertEqual(self.request("/v1/chat/completions", body=self.chat("test"))[0], 504)
+        upstream.assert_called_once_with("POST", "/api/sessions", {}, timeout=5)
+        reply.assert_called_once()
+
+    @patch.object(even_g2_bridge, "even_ai_reply")
+    @patch.object(even_g2_bridge, "request_json")
+    def test_deleted_session_is_replaced_and_persisted(self, upstream, reply):
+        upstream.side_effect = [{"sessionId": "deleted"}, {"sessionId": "replacement"}]
+        reply.side_effect = [
+            urllib.error.HTTPError("http://localhost/api/chat", 404, "Not found", {}, None),
+            "reply",
+        ]
+        self.assertEqual(self.request("/v1/chat/completions", body=self.chat("test"))[0], 200)
+        self.assertEqual(even_g2_bridge.even_ai_session(time.monotonic() + 1, ""), "replacement")
+        self.assertEqual([c.args[0] for c in reply.call_args_list], ["deleted", "replacement"])
+
+    @patch.object(even_g2_bridge, "request_json")
+    def test_only_the_submitted_turn_is_polled(self, upstream):
+        upstream.side_effect = [
+            {"turn": {"state": "accepted"}},
+            {"turn": {"state": "completed", "result": "**reply**"}},
+        ]
+        answer = even_g2_bridge.even_ai_reply("g2-session", "test", time.monotonic() + 2)
+        self.assertEqual(answer, "reply")
+        submit, lookup = upstream.call_args_list
+        self.assertEqual(submit.args[:2], ("POST", "/api/sessions/g2-session/turns"))
+        request_id = submit.args[2]["requestId"]
+        self.assertEqual(lookup.args, ("GET", f"/api/sessions/g2-session/turn-requests/{request_id}"))
+
+    @patch.object(even_g2_bridge, "request_json")
+    def test_timeout_after_acceptance_returns_pending_message(self, upstream):
+        saved_at_poll = []
+
+        def request_upstream(method, path, body=None, *, timeout):
+            if path == "/api/sessions":
+                return {"sessionId": "g2-session"}
+            if path == "/api/sessions/g2-session/turns":
+                return {"turn": {"state": "running"}}
+
+            saved_at_poll.append(json.loads(
+                even_g2_bridge.EVEN_AI_SESSION_FILE.read_text(encoding="utf-8")
+            ))
+            raise TimeoutError
+
+        upstream.side_effect = request_upstream
+        code, result = self.request("/v1/chat/completions", body=self.chat("slow test"))
+        self.assertEqual(code, 200)
+        self.assertEqual(result["choices"][0]["message"]["content"], even_g2_bridge.EVEN_AI_PENDING)
+        self.assertEqual([call.args[0] for call in upstream.call_args_list], ["POST", "POST", "GET"])
+        request_id = upstream.call_args_list[1].args[2]["requestId"]
+        self.assertEqual(saved_at_poll, [{
+            "target": {"xangi": even_g2_bridge.XANGI_BASE_URL, "agent": ""},
+            "sessionId": "g2-session",
+            "latestRequestId": request_id,
+        }])
+        self.assertIn("さっきの返事", result["choices"][0]["message"]["content"])
+
+    @patch.object(even_g2_bridge, "request_json")
+    def test_previous_answer_only_gets_the_saved_request(self, upstream):
+        even_g2_bridge.write_json(even_g2_bridge.EVEN_AI_SETTINGS_FILE, {"agentId": "glasses"})
+        even_g2_bridge.write_json(even_g2_bridge.EVEN_AI_SESSION_FILE, {
+            "target": {"xangi": even_g2_bridge.XANGI_BASE_URL, "agent": "glasses"},
+            "sessionId": "g2-session",
+            "latestRequestId": "saved-request",
+        })
+        original = "元の回答です。\n\n" + "回答の続きです。" * 60
+        completed = {"state": "completed", "result": original}
+        lookup = ("GET", "/api/sessions/g2-session/turn-requests/saved-request")
+        for phrase, turn, expected in (
+            ("さっきの返事。", {"state": "running"}, even_g2_bridge.EVEN_AI_PENDING),
+            ("さっきのへんじ", completed, original),
+            ("さっきの返事を見せて", completed, original),
+            ("前の回答", {"state": "running"}, even_g2_bridge.EVEN_AI_PENDING),
+            ("前の回答を見せて", completed, original),
+            ("前の回答は？", completed, original),
+        ):
+            with self.subTest(phrase=phrase):
+                def request_upstream(method, path, body=None, *, timeout):
+                    return {"turn": turn} if (method, path) == lookup else {}
+
+                upstream.reset_mock()
+                upstream.side_effect = request_upstream
+                code, result = self.request("/v1/chat/completions", body=self.chat(phrase))
+                self.assertEqual([call.args[:2] for call in upstream.call_args_list], [lookup])
+                self.assertEqual(code, 200)
+                self.assertEqual(result["choices"][0]["message"]["content"], expected)
+
+    @patch.object(even_g2_bridge, "request_json")
+    def test_previous_answer_without_a_request_for_current_settings_reports_no_history(self, upstream):
+        target = {"xangi": even_g2_bridge.XANGI_BASE_URL, "agent": ""}
+        for saved in (
+            None,
+            {"target": target, "sessionId": "g2-session"},
+            {
+                "target": {**target, "agent": "old-agent"},
+                "sessionId": "old-session",
+                "latestRequestId": "old-request",
+            },
+            {
+                "target": {**target, "xangi": "https://old.example"},
+                "sessionId": "old-session",
+                "latestRequestId": "old-request",
+            },
+        ):
+            with self.subTest(saved=saved):
+                if saved is not None:
+                    even_g2_bridge.write_json(even_g2_bridge.EVEN_AI_SESSION_FILE, saved)
+                upstream.reset_mock()
+                code, result = self.request("/v1/chat/completions", body=self.chat("前の回答"))
+                upstream.assert_not_called()
+                self.assertEqual(code, 200)
+                self.assertRegex(
+                    result["choices"][0]["message"]["content"], r"(回答|履歴).*(ありません|ない)",
+                )
+
+    @patch.object(even_g2_bridge, "request_json")
+    def test_upstream_busy_reports_unsent_message(self, upstream):
+        busy = io.BytesIO(json.dumps({"error": "この会話は処理中です"}).encode())
+        upstream.side_effect = [
+            {"sessionId": "g2-session"},
+            urllib.error.HTTPError("http://localhost/api/chat", 409, "Conflict", {}, busy),
+        ]
+        code, result = self.request("/v1/chat/completions", body=self.chat("busy test"))
+        self.assertEqual(code, 200)
+        self.assertEqual(result["choices"][0]["message"]["content"], even_g2_bridge.EVEN_AI_BUSY)
+        self.assertEqual(upstream.call_count, 2)
 
 
 def make_detail(count: int) -> dict:

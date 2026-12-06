@@ -6,10 +6,11 @@
   "permissions": [
     "accept authenticated Even G2 requests through the parent xangi device ingress",
     "connect to the parent xangi Web API",
+    "read registered agent names and save the Even AI agent selection in the workspace",
     "run a local Whisper speech-to-text model",
     "read bridge/.env for local Even G2 settings"
   ],
-  "version": "0.1.26",
+  "version": "0.2.0",
   "entrypoint": "scripts/xangi-extension",
   "runtime": {
     "kind": "managed-http"
@@ -28,11 +29,20 @@
       "id": "device.even-g2",
       "protocol": "http",
       "healthPath": "/health"
+    },
+    {
+      "id": "ui.even-g2",
+      "protocol": "http",
+      "healthPath": "/health"
     }
   ],
   "startup": {
     "exclusiveGroup": "gpu",
     "timeoutSeconds": 120
+  },
+  "ui": {
+    "capability": "ui.even-g2",
+    "path": "/ui"
   },
   "deviceIngress": {
     "capability": "device.even-g2",

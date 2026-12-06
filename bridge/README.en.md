@@ -50,11 +50,32 @@ Important values:
 - `XANGI_BASE_URL`: xangi Web URL that provides `/api/chat`
 - `EVEN_BRIDGE_TOKEN`: Bearer token expected from the G2 app
 - `EVEN_BRIDGE_HOST`: use `0.0.0.0` for Tailscale direct HTTP; `127.0.0.1` is enough when publishing with Tailscale Serve
-- `EVEN_MAX_CHARS`: short root-compatible response limit. Terminal history display does not use this limit
+- `EVEN_MAX_CHARS`: character limit for replies displayed in Even AI
 - `EVEN_HISTORY_MESSAGE_MAX_CHARS`: per-message limit sent to G2 history. The app performs pixel-based pagination
 - `EVEN_DISCORD_REPLY_TIMEOUT_SEC`: Max seconds to wait while xangi remote input continues the selected Discord session. The HTTP request to G2 returns first, and completion is retrieved asynchronously.
 - `EVEN_DISCORD_REPLY_JOB_TTL_SEC`: How long async Discord replies remain available for G2 app polling
 - `EVEN_STT_MODEL`: `medium` is the recommended default for Japanese accuracy; use `base` if memory is tight
+
+## Even AI Custom Agent
+
+Connect your phone to the xangi tailnet, then open **Even AI → Settings → Agent configuration → Custom agent** in the Even Realities app.
+
+- For URL, append `/v1/chat/completions` to the private bridge URL, for example `https://your-host.your-tailnet.ts.net:18888/eveng2/v1/chat/completions`.
+- For Token, enter the bridge's existing token. The app uses it to check the model list and send messages.
+- For a Managed Extension, open **Extensions → xangi-even-g2 → Open** in xangi Web and save your agent selection. If the selected agent has a Discord or Slack work channel, the first message starts a conversation there and later messages continue it. Selecting the xangi default or an agent without a work channel uses a Web conversation. Changing the agent or work channel starts a new conversation with the next message.
+- Edit an agent's model, instructions, and workspace under **Settings → Agents** in xangi Web (`/settings#agents`).
+- To start a fresh conversation with the same agent, say **“new conversation”** on G2 or select **新しい会話 (New conversation)** on the extension page. The next question starts a new Web conversation or a thread in the assigned work channel.
+- In standalone mode, set `EVEN_AI_AGENT_ID` in the bridge's `.env`. Leave it blank to use the default agent. In managed mode, the selection saved in the web UI takes precedence.
+- By default, the bridge waits up to 27 seconds. If G2 says the reply is still being prepared, wait a little and say **“previous answer”**. G2 fetches the reply to the last accepted message in that conversation. If it is still running, G2 shows the status without resubmitting the message.
+
+If these two paths are free on xangi's private Tailnet HTTPS listener, Tailscale Serve can provide a shorter URL. Replace the example port `18888` with the appropriate ports for xangi Web and HTTPS Serve.
+
+```bash
+tailscale serve --bg --https=18888 --set-path=/v1/models http://127.0.0.1:18888/api/devices/xangi-even-g2/v1/models
+tailscale serve --bg --https=18888 --set-path=/v1/chat/completions http://127.0.0.1:18888/api/devices/xangi-even-g2/v1/chat/completions
+```
+
+The resulting URL is, for example, `https://your-host.your-tailnet.ts.net:18888/v1/chat/completions`.
 
 ## Run Locally
 

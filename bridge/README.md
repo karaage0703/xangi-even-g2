@@ -54,11 +54,32 @@ EVEN_STT_LANG=ja
 - `XANGI_BASE_URL`: `/api/chat` を提供する xangi Web URL
 - `EVEN_BRIDGE_TOKEN`: G2 アプリから bridge へ送る Bearer token
 - `EVEN_BRIDGE_HOST`: Tailscale direct HTTP なら `0.0.0.0`、Tailscale Serve で出すなら `127.0.0.1` でも可
-- `EVEN_MAX_CHARS`: root互換の短文応答上限。通常の terminal 履歴表示には使いません
+- `EVEN_MAX_CHARS`: Even AIで表示する返答の文字数上限
 - `EVEN_HISTORY_MESSAGE_MAX_CHARS`: G2 履歴へ渡す1メッセージ上限。アプリ側で pixel pagination して読む前提です
 - `EVEN_DISCORD_REPLY_TIMEOUT_SEC`: 選択中の Discord セッションを xangi の remote input 経路で継続し、最終回答を待つ上限秒数。G2へのHTTP応答は先に返し、完了は非同期で取得します。
 - `EVEN_DISCORD_REPLY_JOB_TTL_SEC`: 非同期 Discord 返信を G2 アプリが取得できる保持時間
 - `EVEN_STT_MODEL`: 日本語精度優先なら `medium`、メモリを節約するなら `base`
+
+## Even AIのカスタムエージェント
+
+スマートフォンをxangiのTailnetにつないで、Even Realitiesアプリの **Even AI → 設定 → エージェント設定 → カスタムエージェント** を開きます。
+
+- URLは、Tailnet内のBridge URLに `/v1/chat/completions` を付けたものです。例 `https://your-host.your-tailnet.ts.net:18888/eveng2/v1/chat/completions`。
+- Tokenには、bridgeの既存トークンを入力します。保存時のモデル一覧と会話の両方に同じトークンが必要です。
+- Managed Extensionでは、xangi Webの **拡張 → xangi-even-g2 → 開く** で担当を選んで保存します。担当にDiscordまたはSlackの作業チャンネルが設定されていれば、最初の発話でそのチャンネルに新しい会話を作り、以降は同じ会話を続けます。作業チャンネルのない担当や「xangiの既定」を選んだ場合はWebで会話します。担当や作業チャンネルを変更すると、次の発話から新しい会話が始まります。
+- エージェント自体のモデル・指示・作業場所は、xangi Webの **設定 → エージェント**（`/settings#agents`）で管理します。
+- 担当を変えずに会話を区切るには、拡張画面の **新しい会話** を押します。次の質問で新しいWeb会話または作業チャンネルのスレッドを作ります。
+- 単体起動時はbridgeの `.env` に `EVEN_AI_AGENT_ID` を設定できます。空欄はxangiの既定エージェントです。Managed ExtensionではWeb画面での保存内容が優先されます。
+- 返答の待ち時間は既定で27秒です。「返事を作成中」と出たら、少し待って **「さっきの返事」** と話しかけます。同じ会話で最後に受け付けた発話の返事をG2に表示します。返事がまだできていない場合は、処理中と表示します。
+
+xangi用のTailnet限定HTTPSポートで以下の2パスが空いていれば、Tailscale Serveで短いURLも使えます。例の `18888` はxangi WebとHTTPS Serveの実際のポートに合わせてください。
+
+```bash
+tailscale serve --bg --https=18888 --set-path=/v1/models http://127.0.0.1:18888/api/devices/xangi-even-g2/v1/models
+tailscale serve --bg --https=18888 --set-path=/v1/chat/completions http://127.0.0.1:18888/api/devices/xangi-even-g2/v1/chat/completions
+```
+
+短いURLの例は `https://your-host.your-tailnet.ts.net:18888/v1/chat/completions` です。
 
 ## ローカル起動
 
