@@ -10,11 +10,14 @@ G2 マイク音声の STT、xangi terminal session 操作、Discord 投稿を中
   EVEN_BRIDGE_HOST    待受アドレス（既定 0.0.0.0）
   XANGI_BASE_URL      橋渡し先 xangi Web Chat（既定 http://127.0.0.1:3100）
   EVEN_MAX_CHARS      返答の最大文字数（既定 400）
+  EVEN_AI_AGENT_ID    Even AI専用セッションのxangiエージェントID（空欄は既定）
+  EVEN_AI_REPLY_TIMEOUT_SEC Even AIで最終回答を待つ秒数（既定 27）
   EVEN_HISTORY_MESSAGE_MAX_CHARS G2履歴へ渡す1メッセージ最大文字数（既定 60000）
   EVEN_DISCORD_REPLY_TIMEOUT_SEC Discord返信生成の待ち時間（既定 1800）
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -27,14 +30,47 @@ import time
 import urllib.request
 import urllib.error
 import urllib.parse
+import uuid
 import wave
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+if __package__:
+    from .even_ai_settings import (
+        even_ai_session_generation, read_agent_id, write_json,
+    )
+else:
+    from even_ai_settings import (
+        even_ai_session_generation, read_agent_id, write_json,
+    )
 
 TOKEN = os.environ.get("EVEN_BRIDGE_TOKEN", "").strip()
 PORT = int(os.environ.get("EVEN_BRIDGE_PORT", "8791"))
 HOST = os.environ.get("EVEN_BRIDGE_HOST", "0.0.0.0")
 XANGI_BASE_URL = os.environ.get("XANGI_BASE_URL", "http://127.0.0.1:3100").rstrip("/")
 MAX_CHARS = int(os.environ.get("EVEN_MAX_CHARS", "400"))
+EVEN_AI_MODEL = "openclaw"  # Even AI sends this compatibility label.
+EVEN_AI_PENDING = "返事を作成中です。少し待って「さっきの返事」と話しかけてください。"
+EVEN_AI_BUSY = "前の発話を処理中です。今回は受け付けていません。「さっきの返事」で確認できます。"
+EVEN_AI_NO_PREVIOUS_REPLY = "この会話に取り出せる前の回答がありません。"
+EVEN_AI_LINKED_CREATION_PENDING = "連携先で会話を作れたか、まだ確認できていません。少し待ってから、最初の発話をもう一度送ってください。"
+EVEN_AI_PREVIOUS_REPLY_PHRASES = {
+    "さっきの返事", "さっきのへんじ", "さっきの返事は",
+    "さっきの返事を見せて", "さっきの返事を見せてください",
+    "さっきの返事を読んで", "さっきの返事を教えて",
+    "前の回答", "前の回答は", "前の回答を見せて", "前の回答を見せてください",
+    "前の回答を表示して", "前の回答を読んで", "前の回答を教えて", "前の回答を教えてください",
+    "previous answer", "show the previous answer",
+}
+EVEN_AI_AGENT_ID = os.environ.get("EVEN_AI_AGENT_ID", "").strip()
+EVEN_AI_SETTINGS_FILE = (
+    Path(settings_file) if (settings_file := os.environ.get("EVEN_AI_SETTINGS_FILE")) else None
+)
+EVEN_AI_REPLY_TIMEOUT = float(os.environ.get("EVEN_AI_REPLY_TIMEOUT_SEC", "27"))
+EVEN_AI_SESSION_FILE = Path(os.environ.get(
+    "EVEN_AI_SESSION_FILE", str(Path(__file__).with_name(".even-ai-session.local"))
+))
+EVEN_AI_LOCK = threading.Lock()
 HISTORY_MESSAGE_MAX_CHARS = int(os.environ.get("EVEN_HISTORY_MESSAGE_MAX_CHARS", "60000"))
 DISCORD_REPLY_TIMEOUT_SEC = float(os.environ.get("EVEN_DISCORD_REPLY_TIMEOUT_SEC", "1800"))
 DISCORD_REPLY_JOB_TTL_SEC = float(os.environ.get("EVEN_DISCORD_REPLY_JOB_TTL_SEC", "3600"))
@@ -121,6 +157,182 @@ def request_json(method: str, path: str, body: dict | None = None, timeout: floa
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
     return json.loads(raw) if raw else {}
+
+
+def even_ai_timeout(deadline: float, limit: float = 5.0) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("xangi reply deadline exceeded")
+    return min(remaining, limit)
+
+
+def read_even_ai_session() -> dict:
+    try:
+        saved = json.loads(EVEN_AI_SESSION_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def even_ai_work_channel(agent_id: str, deadline: float) -> dict | None:
+    if not agent_id:
+        return None
+    catalog = request_json("GET", "/api/agents", timeout=even_ai_timeout(deadline))
+    agents = catalog.get("agents")
+    if not isinstance(agents, list):
+        raise RuntimeError("xangi agent list unavailable")
+    agent = next(
+        (item for item in agents if isinstance(item, dict) and item.get("id") == agent_id),
+        None,
+    )
+    if agent is None:
+        raise RuntimeError("configured xangi agent is missing")
+    channel = agent.get("workChannel")
+    if channel is None:
+        return None
+    if (
+        not isinstance(channel, dict)
+        or channel.get("platform") not in ("discord", "slack")
+        or not isinstance(channel.get("channelId"), str)
+        or not channel["channelId"]
+    ):
+        raise RuntimeError("invalid xangi agent work channel")
+    return {"platform": channel["platform"], "channelId": channel["channelId"]}
+
+
+class EvenAiLinkedCreationPending(Exception):
+    pass
+
+
+def even_ai_linked_session_options(target: dict, saved: dict, message: str) -> dict:
+    # Reuse the creation request ID if the upstream accepted the original request
+    # but the bridge did not receive its response before the timeout.
+    message_hash = hashlib.sha256(message.encode("utf-8")).hexdigest()
+    pending = saved.get("pendingCreation")
+    if isinstance(pending, dict) and pending.get("target") == target:
+        if pending.get("messageHash") != message_hash:
+            raise EvenAiLinkedCreationPending()
+        request_id = pending["requestId"]
+    else:
+        request_id = uuid.uuid4().hex
+        saved["pendingCreation"] = {
+            "target": target, "messageHash": message_hash, "requestId": request_id,
+        }
+        write_json(EVEN_AI_SESSION_FILE, saved)
+    return {
+        "mode": "linked",
+        "agentId": target["agent"],
+        "expectedAgentId": target["agent"],
+        "expectedChannel": target["workChannel"],
+        "message": message,
+        "requestId": request_id,
+    }
+
+
+def even_ai_session(
+    deadline: float, agent_id: str, *, work_channel: dict | None = None,
+    message: str = "", generation: str = "", replace: bool = False,
+) -> str:
+    target = {"xangi": XANGI_BASE_URL, "agent": agent_id}
+    if work_channel is not None:
+        target["workChannel"] = work_channel
+    if generation:
+        target["generation"] = generation
+    saved = read_even_ai_session()
+    if not replace:
+        session_id = saved.get("sessionId")
+        if saved.get("target") == target and isinstance(session_id, str) and session_id:
+            return session_id
+
+    options = {"agentId": agent_id} if agent_id else {}
+    if work_channel is not None:
+        options = even_ai_linked_session_options(target, saved, message)
+    try:
+        session_id = request_json(
+            "POST", "/api/sessions", options,
+            timeout=even_ai_timeout(deadline, 12.0 if work_channel is not None else 5.0),
+        ).get("sessionId")
+    except (TimeoutError, urllib.error.URLError) as exc:
+        timed_out = isinstance(exc, TimeoutError) or (
+            isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+        )
+        if work_channel is not None and timed_out:
+            raise EvenAiLinkedCreationPending() from exc
+        raise
+    if not isinstance(session_id, str) or not session_id:
+        raise RuntimeError("xangi sessionId missing")
+
+    write_json(EVEN_AI_SESSION_FILE, {"target": target, "sessionId": session_id})
+    return session_id
+
+
+def even_ai_turn_status(session_id: str, request_id: str, deadline: float) -> dict:
+    base = f"/api/sessions/{urllib.parse.quote(session_id, safe='')}"
+    path = f"{base}/turn-requests/{urllib.parse.quote(request_id, safe='')}"
+    return request_json("GET", path, timeout=even_ai_timeout(deadline)).get("turn", {})
+
+
+def even_ai_previous_reply(agent_id: str, deadline: float) -> str:
+    saved = read_even_ai_session()
+    target = saved.get("target")
+    if (
+        not isinstance(target, dict)
+        or target.get("xangi") != XANGI_BASE_URL
+        or target.get("agent") != agent_id
+    ):
+        return EVEN_AI_NO_PREVIOUS_REPLY
+    session_id, request_id = saved.get("sessionId"), saved.get("latestRequestId")
+    if (
+        not isinstance(session_id, str) or not session_id
+        or not isinstance(request_id, str) or not request_id
+    ):
+        return EVEN_AI_NO_PREVIOUS_REPLY
+    try:
+        turn = even_ai_turn_status(session_id, request_id, deadline)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            exc.close()
+            return EVEN_AI_NO_PREVIOUS_REPLY
+        raise
+    if turn.get("state") in ("accepted", "running"):
+        return EVEN_AI_PENDING
+    if turn.get("state") == "completed" and isinstance(turn.get("result"), str):
+        reply = clean_for_glasses(
+            turn["result"], max_chars=HISTORY_MESSAGE_MAX_CHARS, collapse_newlines=False
+        )
+        if reply:
+            return reply
+    return "前の回答を取得できませんでした。もう一度質問してください。"
+
+
+def even_ai_reply(session_id: str, message: str, deadline: float) -> str:
+    base = f"/api/sessions/{urllib.parse.quote(session_id, safe='')}"
+    request_id = uuid.uuid4().hex
+    accepted = request_json(
+        "POST", f"{base}/turns", {"requestId": request_id, "message": message},
+        timeout=even_ai_timeout(deadline),
+    )
+    turn = accepted.get("turn", {})
+    saved = read_even_ai_session()
+    if saved.get("sessionId") == session_id:
+        saved["latestRequestId"] = request_id
+        write_json(EVEN_AI_SESSION_FILE, saved)
+    while turn.get("state") in ("accepted", "running"):
+        try:
+            time.sleep(min(even_ai_timeout(deadline), 0.25))
+            turn = even_ai_turn_status(session_id, request_id, deadline)
+        except TimeoutError:
+            print("[bridge] Even AI reply still pending at deadline", file=sys.stderr)
+            return EVEN_AI_PENDING
+        except urllib.error.HTTPError as exc:
+            # Submission succeeded. A lookup failure must never cause a resubmission.
+            exc.close()
+            raise RuntimeError("xangi lost the turn status") from exc
+    result = turn.get("result") if turn.get("state") == "completed" else None
+    answer = clean_for_glasses(result) if isinstance(result, str) else ""
+    if not answer:
+        raise RuntimeError("xangi returned no final reply")
+    return answer
 
 
 def clean_session_message_content(content: object, max_chars: int = 120) -> str:
@@ -831,6 +1043,94 @@ class Handler(BaseHTTPRequestHandler):
         self._err(401, "invalid token")
         return False
 
+    def _even_ai_authorized(self) -> bool:
+        if not TOKEN:
+            self._err(503, "Even AI requires a configured bridge token")
+            return False
+        return self._authorized()
+
+    def _even_ai_chat(self, body: object) -> None:
+        messages = body.get("messages") if isinstance(body, dict) else None
+        if not isinstance(messages, list) or body.get("stream") is True:
+            self._err(400, "Expected a non-streaming chat request with messages")
+            return
+        user = next(
+            (m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "user"),
+            {},
+        )
+        message = user.get("content")
+        if not isinstance(message, str) or not message.strip():
+            self._err(400, "A text user message is required")
+            return
+        if not EVEN_AI_LOCK.acquire(blocking=False):
+            self._send_even_ai_reply(EVEN_AI_BUSY)
+            return
+        failure = None
+        try:
+            deadline = time.monotonic() + EVEN_AI_REPLY_TIMEOUT
+            agent_id = read_agent_id(EVEN_AI_SETTINGS_FILE, EVEN_AI_AGENT_ID)
+            message = message.strip()
+            phrase = message.rstrip(" 。、！？.!?").casefold()
+            if phrase in EVEN_AI_PREVIOUS_REPLY_PHRASES:
+                answer = even_ai_previous_reply(agent_id, deadline)
+            else:
+                generation = even_ai_session_generation(EVEN_AI_SESSION_FILE)
+                work_channel = even_ai_work_channel(agent_id, deadline)
+                session_id = even_ai_session(
+                    deadline, agent_id, work_channel=work_channel, message=message, generation=generation,
+                )
+                try:
+                    answer = even_ai_reply(session_id, message, deadline)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 404:
+                        raise
+                    exc.close()
+                    session_id = even_ai_session(
+                        deadline, agent_id, work_channel=work_channel, message=message,
+                        generation=generation, replace=True,
+                    )
+                    answer = even_ai_reply(session_id, message, deadline)
+        except EvenAiLinkedCreationPending:
+            answer = EVEN_AI_LINKED_CREATION_PENDING
+        except urllib.error.HTTPError as exc:
+            with exc:
+                failure = (409 if exc.code == 409 else 502, "xangi rejected the Even AI request")
+                if exc.code == 409:
+                    try:
+                        error = json.loads(exc.read(4096))
+                    except (OSError, ValueError):
+                        error = {}
+                    if isinstance(error, dict) and error.get("error") == "この会話は処理中です":
+                        answer = EVEN_AI_BUSY
+                        failure = None
+        except (TimeoutError, urllib.error.URLError) as exc:
+            is_timeout = isinstance(exc, TimeoutError) or (
+                isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+            )
+            failure = (504 if is_timeout else 502, "xangi did not return an Even AI reply")
+        except (RuntimeError, OSError, ValueError):
+            failure = (502, "xangi did not return an Even AI reply")
+        finally:
+            EVEN_AI_LOCK.release()
+        if failure:
+            self._err(*failure)
+        else:
+            self._send_even_ai_reply(answer)
+
+    def _send_even_ai_reply(self, answer: str) -> None:
+        payload = {
+            "id": f"chatcmpl-{uuid.uuid4().hex}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": EVEN_AI_MODEL,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": answer},
+                "finish_reason": "stop",
+            }],
+        }
+        self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
     def do_OPTIONS(self):  # noqa: N802 — WebView の CORS preflight
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -845,6 +1145,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
+        if path.endswith("/v1/models"):
+            if self._even_ai_authorized():
+                payload = {"object": "list", "data": [{"id": EVEN_AI_MODEL, "object": "model"}]}
+                self._send(200, json.dumps(payload).encode("utf-8"))
+            return
         # ヘルスチェック
         if path in ("", "/", "/health") or path.endswith("/health"):
             self._send(200, json.dumps({"ok": True, "xangi": XANGI_BASE_URL}).encode())
@@ -961,8 +1266,9 @@ class Handler(BaseHTTPRequestHandler):
             length = 0
         raw = self.rfile.read(length) if length > 0 else b""
 
-        # 認証
-        if not self._authorized():
+        path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        even_ai = path.endswith("/v1/chat/completions")
+        if not (self._even_ai_authorized() if even_ai else self._authorized()):
             return
 
         # STT エンドポイント: body は生 PCM (s16le 16kHz mono)、応答は {"text": ...}
@@ -987,7 +1293,9 @@ class Handler(BaseHTTPRequestHandler):
             self._err(400, "invalid json")
             return
 
-        path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        if even_ai:
+            self._even_ai_chat(body)
+            return
         if path.endswith("/terminal/session"):
             try:
                 existing_id = str(body.get("session_id") or body.get("sessionId") or "").strip()

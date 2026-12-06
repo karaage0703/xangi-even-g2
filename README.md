@@ -2,35 +2,23 @@
 
 日本語 | [English](README.en.md)
 
-Even Realities G2 から [xangi](https://github.com/karaage0703/xangi) の会話を読み、音声で話しかける Even Hub アプリです。
+Even Realities G2から自分の [xangi](https://github.com/karaage0703/xangi) に話しかけられます。まず試すなら、G2標準の **Even AI** を使う方法が手軽です。
 
-## 主な機能
+<img src="docs/images/xangi-even-g2-cover.png" width="640" alt="xangiの青いXロゴと、レンズに返事を表示するスマートグラスのイラスト">
 
-- Web・Discord・Slack の会話履歴をメガネで読む
-- 音声を文字起こしし、確認してから Web・Discord の会話へ送信
-- 回答と返信候補を表示し、メガネから会話を続ける
-- 自分の xangi に Tailscale 経由で接続し、ローカル Whisper で音声認識
+## Even AIで話しかける
 
-## 構成
+Even AIが文字起こしし、xangiにはテキストが届きます。スマホにはEven RealitiesアプリとTailscale、xangi側にはこの拡張のbridgeがあれば始められます。**専用Even HubアプリやローカルWhisperのインストールは不要です。**
 
-```mermaid
-flowchart LR
-    G2[Even G2 / Even Hub] <--> Bridge[bridge]
-    Bridge <--> Xangi[xangi Web API]
-    Bridge --> STT[ローカル Whisper]
-```
+1. [XANGI_SETUP](XANGI_SETUP.md) に沿って、xangi側でbridgeを起動します。
+2. スマホを同じTailnetにつなぎ、Even Realitiesアプリの **Even AI → 設定 → エージェント設定 → カスタムエージェント** にURLとトークンを登録します。
+3. G2で「Hey Even」と話しかけます。返事が遅いときは「さっきの返事」で取り出せます。
 
-bridge と音声認識サーバーは、xangi の Managed Extension として管理できます。詳しくは[設計](docs/design.md)を参照してください。
+xangi Webの **拡張 → xangi-even-g2 → 開く** で応答する担当を選べます。担当にDiscordやSlackの作業チャンネルがあれば、会話はそこに作られます。区切りたいときは同じ設定画面の **新しい会話** を押します。次の質問から新しい会話が始まります。
 
-## 使い始める
+## 専用Even Hubアプリで会話を開く
 
-Even G2、Even Hub を入れた iPhone、xangi を動かすマシンを用意します。iPhone とマシンを同じ Tailscale ネットワークに接続してください。
-
-1. [Extension セットアップ](XANGI_SETUP.md)に従い、bridge と音声認識を起動します。
-2. [セットアップガイド](docs/setup.md)に従い、Even Hub アプリをビルド・インストールします。
-3. iPhone の companion 画面で Bridge URL と Token を保存し、G2 から会話を開きます。
-
-操作方法は[使い方](docs/usage.md)、手動起動や接続トラブルは[セットアップガイド](docs/setup.md)を参照してください。
+G2で既存のWeb・Discord・Slackの会話を一覧から開いたり、長い回答ができるまで画面で待ったりしたい場合は、専用アプリを使います。専用アプリで音声入力する場合は、ローカルWhisperなどbridge側の文字起こしを用意します。[専用アプリのセットアップ](docs/setup.md)と[使い方](docs/usage.md)を参照してください。
 
 ## ドキュメント
 

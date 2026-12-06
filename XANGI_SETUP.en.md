@@ -1,22 +1,19 @@
 # xangi Extension setup
 
-This repository can run the Even G2 bridge and local Whisper service as a
-xangi-managed Extension.
+Run the bridge as a xangi Managed Extension for built-in Even AI. Even AI transcribes speech on its own, so you can leave local Whisper uninstalled on the xangi host.
 
 ## Set up the Extension
 
-1. Create the Python environment:
+1. On first setup, create the Python environment and configuration file in the repository's `bridge` directory. These commands are for Even AI.
 
    ```bash
    cd bridge
-   uv sync
+   uv venv --python 3.12
    cp .env.example .env
    ```
 
-2. Edit `bridge/.env`. Keep `EVEN_BRIDGE_TOKEN` private. The managed runtime
-   automatically uses the parent xangi Web URL, so `XANGI_BASE_URL` is only a
-   fallback for standalone operation.
-3. Register and start the Extension from the repository root:
+2. In `bridge/.env`, set a private random `EVEN_BRIDGE_TOKEN`. The example configuration starts the bridge on its own. The Managed Extension uses the parent xangi Web URL.
+3. Return to the repository root and start the extension:
 
    ```bash
    xangi extension link ./xangi-extension.json
@@ -25,16 +22,9 @@ xangi-managed Extension.
    xangi extension doctor xangi-even-g2
    ```
 
-   Do not treat `start` alone as readiness. Wait for `doctor` to report that
-   both the bridge and STT are ready.
-4. Verify with `xangi extension list` that `xangi-even-g2` is registered for
-   autostart.
-5. For a Managed Extension, set Bridge URL to the short HTTPS URL described below. The internal upstream is `http://<xangi-host>:<xangi-port>/api/devices/xangi-even-g2`. The xangi host must support this ingress. Keep the dedicated `EVEN_BRIDGE_TOKEN` (`DEVICE_BRIDGE_TOKEN` is also accepted). Bridge and STT bind automatically allocated loopback ports; configured HOST/PORT values apply only to standalone operation. Do not enter internal ports in the companion.
+   Check for `ready: true` in `doctor`. The Even AI-only setup reports `stt.enabled: false`.
 
-Stop old PM2 processes after verifying migration. Existing port 8791 URLs must be changed to the shared ingress.
-
-Set `EVEN_EXTENSION_STT_ENABLED=false` to run only the bridge and use an
-external speech-to-text endpoint or command.
+The bridge listens on an automatically assigned loopback port. The phone connects to the tailnet HTTPS URL below. If you used the older PM2 setup, stop it after confirming that the new URL works.
 
 ## Connect using a short HTTPS URL (recommended)
 
@@ -51,7 +41,24 @@ tailscale serve --bg --https=18888 http://127.0.0.1:18888
 tailscale serve --bg --https=18888 --set-path=/eveng2 http://127.0.0.1:18888/api/devices/xangi-even-g2
 ```
 
-### Set up the iPhone
+### Set up Even AI on your phone
+
+In the Even Realities app **2.5.0 or later**, open **Even AI → Settings → Agent configuration → Custom agent**.
+
+1. Enter `xangi` as the name and use a URL in this format. For Token, use `EVEN_BRIDGE_TOKEN` from `bridge/.env`. If you also set `DEVICE_BRIDGE_TOKEN`, it takes precedence.
+
+   ```text
+   https://<your-machine>.<your-tailnet>.ts.net:18888/eveng2/v1/chat/completions
+   ```
+
+2. Save it, select **My agents → xangi**, and ask a short question on G2.
+3. In xangi Web, open **Extensions → xangi-even-g2 → Open** to select the responding agent. If the agent has a work channel, the conversation starts there.
+
+[Even's Custom Agent Setup Guide](https://support.evenrealities.com/hc/en-us/articles/18505639031055-Custom-Agent-Setup-Guide)
+
+### Connect the dedicated Even Hub app
+
+Voice input in the dedicated app uses bridge-side transcription. To use local Whisper, run `uv sync --frozen` in the repository's `bridge` directory and set `EVEN_EXTENSION_STT_ENABLED=true` in `bridge/.env`. If the extension is running, apply the change with `xangi extension restart xangi-even-g2`.
 
 Use the hostname printed by the commands above. In the companion app, save the following **Bridge URL** and your dedicated token:
 
@@ -60,6 +67,8 @@ https://<your-machine>.<your-tailnet>.ts.net:18888/eveng2
 ```
 
 Open xangi itself at the same URL without `/eveng2`. Use the hostname, not the `100.x.x.x` IP address, because the HTTPS certificate is issued for that hostname. Confirm that the G2 session list appears. Keep your token private.
+
+If Whisper is already running and you are switching to Even AI only, set `EVEN_EXTENSION_STT_ENABLED=false` and restart the extension. An environment variable of the same name inherited from the parent takes precedence.
 
 <details>
 <summary>Migration notes for an existing Tailscale setup</summary>
@@ -85,8 +94,7 @@ After initial setup or an Extension update, compare the bundled
 ## Updates
 
 For a repository-managed Extension update, the manifest's `update.prepare`
-runs `uv sync --frozen` against `bridge/uv.lock`. Recheck `status` and `doctor`
-after the update, then propose any material bundled-skill changes separately.
+runs `uv sync --frozen` against `bridge/uv.lock`. It installs the Whisper dependencies too. With `EVEN_EXTENSION_STT_ENABLED=false`, the Whisper process stays off. After updating, check the running status with `doctor`.
 
 ## Logs
 
