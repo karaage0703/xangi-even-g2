@@ -2,6 +2,7 @@
   "schemaVersion": 2,
   "id": "xangi-even-g2",
   "displayName": "xangi-even-g2",
+  "icon": "assets/icon.svg",
   "description": "Runs the Even G2 bridge and local speech-to-text service under xangi.",
   "permissions": [
     "accept authenticated Even G2 requests through the parent xangi device ingress",
@@ -10,7 +11,7 @@
     "run a local Whisper speech-to-text model",
     "read bridge/.env for local Even G2 settings"
   ],
-  "version": "0.2.0",
+  "version": "0.2.1",
   "entrypoint": "scripts/xangi-extension",
   "runtime": {
     "kind": "managed-http"
